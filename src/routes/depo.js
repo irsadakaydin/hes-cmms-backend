@@ -20,6 +20,24 @@ const CIKIS_ONAY_ROLLERI = ["SANTRAL_SORUMLUSU", "ISLETME_ADMIN", "ADMIN"];
 // ayrıca bir rol listesi yok, yalnızca "bu santrale erişimi var mı" kontrolü
 // yeterli.
 
+// Dış servislere (QR kod üretici, görsel depoları) atılan fetch() çağrıları
+// için üst sınır. BUNUN OLMAMASI, geçmişte veritabanı bağlantı havuzunun
+// SAATLERCE boşalmamasına yol açan asıl nedendi: dış servis hata vermeden
+// sessizce asılı kalırsa, zaman aşımsız fetch() sonsuza kadar bekler ve bu
+// süre boyunca isteğin aldığı DB bağlantısı (withDbContext) hiç iade
+// edilmez. 10 saniye sonra vazgeçip bağlantının serbest kalmasını sağlar.
+const DIS_SERVIS_ZAMAN_ASIMI_MS = 10000;
+
+async function zamanAsimliFetch(url, secenekler = {}) {
+  const controller = new AbortController();
+  const zamanlayici = setTimeout(() => controller.abort(), DIS_SERVIS_ZAMAN_ASIMI_MS);
+  try {
+    return await fetch(url, { ...secenekler, signal: controller.signal });
+  } finally {
+    clearTimeout(zamanlayici);
+  }
+}
+
 async function santralErisimVarMi(req, santral_id) {
   if (req.user.rol === "ADMIN") return true;
   const { rows } = await req.db.query(
@@ -621,12 +639,16 @@ router.get("/depo/malzemeler/:malzeme_id/karekod-pdf", async (req, res, next) =>
 
     let karekodBuffer = null;
     try {
-      const yanit = await fetch(karekodApiUrl);
+      // ZAMAN AŞIMLI fetch — bkz. dosya başındaki zamanAsimliFetch açıklaması.
+      // QR servisi asılı kalırsa bu istek en fazla 10 sn bekler, veritabanı
+      // bağlantısını sonsuza kadar elde tutmaz.
+      const yanit = await zamanAsimliFetch(karekodApiUrl);
       if (yanit.ok) {
         karekodBuffer = Buffer.from(await yanit.arrayBuffer());
       }
     } catch {
-      // karekod servisi ulaşılamazsa PDF yine de metinle üretilir
+      // karekod servisi ulaşılamazsa/zaman aşımına uğrarsa PDF yine de
+      // metinle üretilir
     }
 
     const FONT_NORMAL = path.join(__dirname, "..", "DejaVuSans.ttf");

@@ -13,6 +13,25 @@ const { withDbContext } = require("../middleware/dbContext");
 const FONT_NORMAL = path.join(__dirname, "..", "DejaVuSans.ttf");
 const FONT_KALIN = path.join(__dirname, "..", "DejaVuSans-Bold.ttf");
 
+// Dış servislere (Supabase Storage'daki fotoğraf/imza dosyaları) atılan
+// fetch() çağrıları için üst sınır. BUNUN OLMAMASI, veritabanı bağlantı
+// havuzunun SAATLERCE boşalmamasına yol açan nedenlerden biriydi: depolama
+// servisi hata vermeden sessizce asılı kalırsa, zaman aşımsız fetch()
+// sonsuza kadar bekler ve bu süre boyunca isteğin aldığı DB bağlantısı
+// (withDbContext) hiç iade edilmez — özellikle toplu ZIP indirmede (500
+// kayda kadar, her biri birden fazla fotoğraf içerebilir) bu riski büyütür.
+const DIS_SERVIS_ZAMAN_ASIMI_MS = 10000;
+
+async function zamanAsimliFetch(url, secenekler = {}) {
+  const controller = new AbortController();
+  const zamanlayici = setTimeout(() => controller.abort(), DIS_SERVIS_ZAMAN_ASIMI_MS);
+  try {
+    return await fetch(url, { ...secenekler, signal: controller.signal });
+  } finally {
+    clearTimeout(zamanlayici);
+  }
+}
+
 const router = express.Router();
 router.use(requireAuth, withDbContext);
 
@@ -915,7 +934,11 @@ async function gorevDetayIcinVeriCek(req, gorev_id) {
 
 /** Bir görsel kaynağını (base64 data URL ya da http(s) URL) pdfkit'e
  * verilebilecek bir Buffer'a çevirir. Supabase Storage'a yüklenmiş
- * fotoğraf/imzalar http(s) URL, yapılandırılmamışsa base64 data URL olur. */
+ * fotoğraf/imzalar http(s) URL, yapılandırılmamışsa base64 data URL olur.
+ * ZAMAN AŞIMLI fetch kullanıyor — bkz. dosya başındaki zamanAsimliFetch
+ * açıklaması. Bu fonksiyon hem tekil PDF indirmede hem de TOPLU ZIP
+ * indirmede (500 kayda kadar) çağrıldığı için, buradaki bir asılı kalma
+ * en çok veritabanı bağlantı havuzunu tüketme riski taşıyan noktaydı. */
 async function gorseleGetir(kaynak) {
   if (!kaynak) return null;
   if (kaynak.startsWith("data:")) {
@@ -924,7 +947,7 @@ async function gorseleGetir(kaynak) {
     return Buffer.from(eslesme[1], "base64");
   }
   try {
-    const yanit = await fetch(kaynak);
+    const yanit = await zamanAsimliFetch(kaynak);
     if (!yanit.ok) return null;
     const arrayBuffer = await yanit.arrayBuffer();
     return Buffer.from(arrayBuffer);
