@@ -8,6 +8,10 @@ router.use(requireAuth, withDbContext);
 // Ekipman ekleme/düzenleme/silme için minimum rol
 const YONETICI_ROLLERI = ["SANTRAL_SORUMLUSU", "ISLETME_ADMIN", "ADMIN"];
 
+// Geçersiz biçimli bir kimlik (UUID) veritabanına gitmeden 400 ile reddedilsin
+// diye (aksi halde Postgres "invalid input syntax for type uuid" hatası verir).
+const UUID_DESENI = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Verilen santral_id, oturum açan kullanıcının erişebildiği santraller
  * arasında mı — açık ve anlaşılır bir 403 döndürmek için RLS'den ÖNCE
@@ -36,6 +40,109 @@ router.get("/santraller/:santral_id/ekipmanlar", async (req, res, next) => {
                 CASE WHEN unite_no ~ '^\\d+$' THEN unite_no::int ELSE 999999 END,
                 unite_no`,
       [req.params.santral_id]
+    );
+    res.json({ veri: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/v1/santraller/:santral_id/ekipman-agaci?klasor_id=
+// Ekipman Oluştur sayfasındaki "Bu konumdaki ekipmanlar" listesi için: verilen
+// klasörün VE TÜM ALT KLASÖRLERİNİN ekipmanlarını, alt klasör yoluna göre
+// gruplanabilecek biçimde döner (alt_yol: seçili klasöre göre göreli yol, seçili
+// klasörün kendisindekiler için boş metin). klasor_id verilmezse santralin tüm
+// klasör ağacındaki ekipmanlar gelir (alt_yol kökten başlar); ayrıca hiçbir
+// klasöre bağlı olmayan ekipmanlar "konumsuz" alanında ayrı döner.
+// Yalnızca OKUR — hiçbir kaydı değiştirmez.
+router.get("/santraller/:santral_id/ekipman-agaci", async (req, res, next) => {
+  try {
+    const { santral_id } = req.params;
+    if (!(await santralErisimVarMi(req, santral_id))) {
+      return res.status(403).json({ hata_kodu: "YETKI_YOK", mesaj: "Bu santrale erişim yetkiniz yok." });
+    }
+    const klasorId = req.query.klasor_id || null;
+    if (klasorId && !UUID_DESENI.test(klasorId)) {
+      return res.status(400).json({ hata_kodu: "GECERSIZ_KLASOR", mesaj: "klasor_id geçerli bir kimlik değil." });
+    }
+
+    const baslangic = klasorId
+      ? `SELECT k.klasor_id, ''::text AS yol, 0 AS derinlik
+         FROM ekipman_klasoru k WHERE k.santral_id = $1 AND k.klasor_id = $2`
+      : `SELECT k.klasor_id, k.ad::text AS yol, 0 AS derinlik
+         FROM ekipman_klasoru k WHERE k.santral_id = $1 AND k.ust_klasor_id IS NULL`;
+
+    const { rows } = await req.db.query(
+      `WITH RECURSIVE alt AS (
+         ${baslangic}
+         UNION ALL
+         SELECT c.klasor_id,
+                CASE WHEN alt.yol = '' THEN c.ad::text ELSE alt.yol || ' > ' || c.ad END,
+                alt.derinlik + 1
+         FROM ekipman_klasoru c
+         JOIN alt ON c.ust_klasor_id = alt.klasor_id
+         WHERE c.periyot_tipi IS NULL AND alt.derinlik < 30
+       )
+       SELECT e.ekipman_id, e.ad, e.tip, e.unite_no, e.durum, e.klasor_id, alt.yol AS alt_yol,
+              (SELECT COUNT(*) FROM bakim_plani bp WHERE bp.ekipman_id = e.ekipman_id AND bp.aktif_mi = TRUE) AS plan_sayisi
+       FROM ekipman e
+       JOIN alt ON alt.klasor_id = e.klasor_id
+       WHERE e.santral_id = $1
+       ORDER BY alt.yol, e.ad`,
+      klasorId ? [santral_id, klasorId] : [santral_id]
+    );
+
+    let konumsuz = [];
+    if (!klasorId) {
+      const sonuc = await req.db.query(
+        `SELECT e.ekipman_id, e.ad, e.tip, e.unite_no, e.durum, e.klasor_id,
+                (SELECT COUNT(*) FROM bakim_plani bp WHERE bp.ekipman_id = e.ekipman_id AND bp.aktif_mi = TRUE) AS plan_sayisi
+         FROM ekipman e
+         WHERE e.santral_id = $1 AND e.klasor_id IS NULL
+         ORDER BY e.ad`,
+        [santral_id]
+      );
+      konumsuz = sonuc.rows;
+    }
+
+    res.json({ veri: rows, konumsuz });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/v1/ekipmanlar/:ekipman_id/bakim-planlari — bir ekipmana bağlı bakım
+// planlarını (şablon, periyot, tarih, sorumlular) döner. Yalnızca OKUR.
+router.get("/ekipmanlar/:ekipman_id/bakim-planlari", async (req, res, next) => {
+  try {
+    if (!UUID_DESENI.test(req.params.ekipman_id)) {
+      return res.status(400).json({ hata_kodu: "GECERSIZ_ID", mesaj: "ekipman_id geçerli bir kimlik değil." });
+    }
+    const { rows: ekipmanRows } = await req.db.query(`SELECT santral_id FROM ekipman WHERE ekipman_id = $1`, [
+      req.params.ekipman_id,
+    ]);
+    if (!ekipmanRows[0]) {
+      return res.status(404).json({ hata_kodu: "EKIPMAN_BULUNAMADI", mesaj: "Ekipman bulunamadı." });
+    }
+    if (!(await santralErisimVarMi(req, ekipmanRows[0].santral_id))) {
+      return res.status(403).json({ hata_kodu: "YETKI_YOK", mesaj: "Bu ekipmana erişim yetkiniz yok." });
+    }
+
+    const { rows } = await req.db.query(
+      `SELECT bp.plan_id, bp.periyot, bp.baslangic_tarihi, bp.bitis_tarihi, bp.aktif_mi,
+              bs.sablon_id, bs.ad AS sablon_adi,
+              COALESCE(
+                (SELECT json_agg(json_build_object('kullanici_id', k.kullanici_id, 'ad_soyad', k.ad_soyad) ORDER BY k.ad_soyad)
+                 FROM bakim_plani_sorumlu bps
+                 JOIN kullanici k ON k.kullanici_id = bps.kullanici_id
+                 WHERE bps.plan_id = bp.plan_id),
+                '[]'
+              ) AS sorumlular
+       FROM bakim_plani bp
+       JOIN bakim_sablonu bs ON bs.sablon_id = bp.sablon_id
+       WHERE bp.ekipman_id = $1
+       ORDER BY bp.aktif_mi DESC, bp.baslangic_tarihi DESC`,
+      [req.params.ekipman_id]
     );
     res.json({ veri: rows });
   } catch (err) {
