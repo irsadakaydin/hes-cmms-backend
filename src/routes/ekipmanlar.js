@@ -111,6 +111,75 @@ router.get("/santraller/:santral_id/ekipman-agaci", async (req, res, next) => {
   }
 });
 
+// GET /api/v1/santraller/:santral_id/konum-ozeti?klasor_id=
+// Ekipman Oluştur sayfasının üstündeki KATEGORİ ÇUBUĞU (kök klasörler ve her birinin
+// alt ağacındaki ekipman sayısı) ile seçili konumun CANLI SAYAÇLARI için:
+//   secili.alt_konum_sayisi : seçili klasörün doğrudan alt klasörleri (periyot yaprakları
+//                             hariç); klasor_id verilmezse kök klasör sayısı
+//   secili.ekipman_sayisi   : seçili klasörün tüm alt ağacındaki ekipman sayısı
+//   secili.plan_sayisi      : o ekipmanlara bağlı AKTİF bakım planı sayısı
+// Yalnızca OKUR — hiçbir kaydı değiştirmez.
+router.get("/santraller/:santral_id/konum-ozeti", async (req, res, next) => {
+  try {
+    const { santral_id } = req.params;
+    if (!(await santralErisimVarMi(req, santral_id))) {
+      return res.status(403).json({ hata_kodu: "YETKI_YOK", mesaj: "Bu santrale erişim yetkiniz yok." });
+    }
+    const klasorId = req.query.klasor_id || null;
+    if (klasorId && !UUID_DESENI.test(klasorId)) {
+      return res.status(400).json({ hata_kodu: "GECERSIZ_KLASOR", mesaj: "klasor_id geçerli bir kimlik değil." });
+    }
+
+    const { rows: kategoriler } = await req.db.query(
+      `WITH RECURSIVE agac AS (
+         SELECT k.klasor_id, k.klasor_id AS kok_id, 0 AS derinlik
+         FROM ekipman_klasoru k WHERE k.santral_id = $1 AND k.ust_klasor_id IS NULL
+         UNION ALL
+         SELECT c.klasor_id, agac.kok_id, agac.derinlik + 1
+         FROM ekipman_klasoru c JOIN agac ON c.ust_klasor_id = agac.klasor_id
+         WHERE c.periyot_tipi IS NULL AND agac.derinlik < 30
+       )
+       SELECT k.klasor_id, k.ad, COUNT(e.ekipman_id) AS ekipman_sayisi
+       FROM ekipman_klasoru k
+       LEFT JOIN agac ON agac.kok_id = k.klasor_id
+       LEFT JOIN ekipman e ON e.klasor_id = agac.klasor_id AND e.santral_id = $1
+       WHERE k.santral_id = $1 AND k.ust_klasor_id IS NULL
+       GROUP BY k.klasor_id, k.ad, k.sira
+       ORDER BY k.sira, k.ad`,
+      [santral_id]
+    );
+
+    const taban = klasorId
+      ? `SELECT k.klasor_id, 0 AS derinlik FROM ekipman_klasoru k WHERE k.santral_id = $1 AND k.klasor_id = $2`
+      : `SELECT k.klasor_id, 0 AS derinlik FROM ekipman_klasoru k WHERE k.santral_id = $1 AND k.ust_klasor_id IS NULL`;
+    const altKonum = klasorId
+      ? `(SELECT COUNT(*) FROM ekipman_klasoru c WHERE c.santral_id = $1 AND c.periyot_tipi IS NULL AND c.ust_klasor_id = $2)`
+      : `(SELECT COUNT(*) FROM ekipman_klasoru c WHERE c.santral_id = $1 AND c.periyot_tipi IS NULL AND c.ust_klasor_id IS NULL)`;
+
+    const { rows: seciliRows } = await req.db.query(
+      `WITH RECURSIVE alt AS (
+         ${taban}
+         UNION ALL
+         SELECT c.klasor_id, alt.derinlik + 1
+         FROM ekipman_klasoru c JOIN alt ON c.ust_klasor_id = alt.klasor_id
+         WHERE c.periyot_tipi IS NULL AND alt.derinlik < 30
+       )
+       SELECT
+         (SELECT COUNT(*) FROM ekipman e JOIN alt ON alt.klasor_id = e.klasor_id WHERE e.santral_id = $1) AS ekipman_sayisi,
+         (SELECT COUNT(*) FROM bakim_plani bp
+            JOIN ekipman e ON e.ekipman_id = bp.ekipman_id
+            JOIN alt ON alt.klasor_id = e.klasor_id
+          WHERE e.santral_id = $1 AND bp.aktif_mi = TRUE) AS plan_sayisi,
+         ${altKonum} AS alt_konum_sayisi`,
+      klasorId ? [santral_id, klasorId] : [santral_id]
+    );
+
+    res.json({ kategoriler, secili: seciliRows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/v1/ekipmanlar/:ekipman_id/bakim-planlari — bir ekipmana bağlı bakım
 // planlarını (şablon, periyot, tarih, sorumlular) döner. Yalnızca OKUR.
 router.get("/ekipmanlar/:ekipman_id/bakim-planlari", async (req, res, next) => {
