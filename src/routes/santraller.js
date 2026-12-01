@@ -196,4 +196,13 @@ router.delete("/:santral_id", requireRole("ADMIN"), async (req, res, next) => {
   }
 });
 
+// ---------------------------------------------------------------------
+// KALICI SİLME — yalnızca GM, KENDİ ŞİFRESİYLE; santral ve bağlı her şey TEK İŞLEMDE silinir.
+// Mantık kaliciSilme.js içindedir. Yukarıdaki DELETE /:santral_id (yalnızca boş santrali
+// siler) olduğu gibi korunur.
+// ---------------------------------------------------------------------
+const kaliciSilme = require("./kaliciSilme");
+router.get("/:santral_id/silme-ozeti", requireRole("ADMIN"), kaliciSilme.santralOzeti);
+router.post("/:santral_id/kalici-sil", requireRole("ADMIN"), kaliciSilme.santralKaliciSil);
+
 module.exports = router;

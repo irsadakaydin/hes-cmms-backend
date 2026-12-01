@@ -212,4 +212,13 @@ router.delete("/:isletme_id", requireRole("ADMIN"), async (req, res, next) => {
   }
 });
 
+// ---------------------------------------------------------------------
+// KALICI SİLME — yalnızca GM, KENDİ ŞİFRESİYLE; holding, altındaki tüm santraller ve holdinge
+// ait kullanıcı hesapları TEK İŞLEMDE silinir. Mantık kaliciSilme.js içindedir. Yukarıdaki
+// DELETE /:isletme_id (yalnızca boş holdingi siler) olduğu gibi korunur.
+// ---------------------------------------------------------------------
+const kaliciSilme = require("./kaliciSilme");
+router.get("/:isletme_id/silme-ozeti", requireRole("ADMIN"), kaliciSilme.isletmeOzeti);
+router.post("/:isletme_id/kalici-sil", requireRole("ADMIN"), kaliciSilme.isletmeKaliciSil);
+
 module.exports = router;
